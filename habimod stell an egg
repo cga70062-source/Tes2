@@ -1,0 +1,390 @@
+--[[==============================================================
+  STEAL AN EGG  •  AUTO STEAL  (mượt - không giật)
+  Executor: Delta / Solara / Wave / AWP / Xeno / Habimod ...
+  Load online:
+     loadstring(game:HttpGet("https://raw.githubusercontent.com/<user>/<repo>/main/egg.lua"))()
+  Cấu hình ở bảng CFG ngay bên dưới.
+================================================================]]
+
+if _G.EGG_STOP then pcall(_G.EGG_STOP) end
+
+local CFG = {
+	delay      = 0.30,    -- nghỉ giữa 2 lần lấy (tăng lên 0.5 nếu máy yếu)
+	grabWait   = 0.08,    -- thời gian chạm trứng
+	pick       = "near",  -- "near" = gần nhất | "far" = xa nhất
+	camMode    = "freeze",-- "freeze" = đứng yên nhìn 1 chỗ (KHÔNG giật) | "follow"
+	lowGFX     = true,    -- tắt shadow + khoá 60fps cho đỡ lag
+	killFX     = false,   -- true = tắt luôn particle/trail (đẹp hay xấu tuỳ game)
+	reGrabWait = 2.0,     -- không lấy lại 1 quả trứng trong X giây
+	maxTrips   = 0,       -- 0 = vô hạn
+	autostart  = true,
+}
+
+local Players = game:GetService("Players")
+local UIS     = game:GetService("UserInputService")
+local LP      = Players.LocalPlayer
+local cam     = workspace.CurrentCamera
+
+local running, trips, eggCache, cacheAt = false, 0, {}, 0
+local baseCF, savedCam, cooldown = nil, nil, setmetatable({}, { __mode = "k" })
+
+------------------------------------------------------------------
+-- helper
+------------------------------------------------------------------
+local function getChar()
+	local c = LP.Character
+	if not c then return nil end
+	local root = c:FindFirstChild("HumanoidRootPart")
+	local hum  = c:FindFirstChildOfClass("Humanoid")
+	if root and hum and hum.Health > 0 then return c, root, hum end
+	return nil
+end
+
+local KEY = { "egg", "trung" }
+local function eggName(n)
+	local l = string.lower(n)
+	for _, k in ipairs(KEY) do
+		if string.find(l, k, 1, true) then return true end
+	end
+	return false
+end
+
+------------------------------------------------------------------
+-- quét trứng: BFS giới hạn độ sâu, KHÔNG gọi GetDescendants mỗi vòng
+------------------------------------------------------------------
+local function scanEggs()
+	local out, seen = {}, 0
+	local q, qi = { { workspace, 0 } }, 1
+	while qi <= #q and seen < 8000 do
+		local node, d = q[qi][1], q[qi][2]
+		qi = qi + 1
+		local ok, kids = pcall(function() return node:GetChildren() end)
+		if ok then
+			for _, c in ipairs(kids) do
+				seen = seen + 1
+				local cls = c.ClassName
+				if cls == "Model" or cls == "Folder" or cls == "Configuration" then
+					if d < 7 then q[#q + 1] = { c, d + 1 } end
+					if eggName(c.Name) then
+						local part = nil
+						local okp, p = pcall(function()
+							return c.PrimaryPart or c:FindFirstChildWhichIsA("BasePart", true)
+						end)
+						if okp then part = p end
+						if part then out[#out + 1] = part end
+					end
+				elseif c:IsA("BasePart") and eggName(c.Name) then
+					out[#out + 1] = c
+				end
+			end
+		end
+	end
+	-- lọc trùng + bỏ part của chính mình
+	local seenSet, list = {}, {}
+	for _, p in ipairs(out) do
+		if not seenSet[p] and p.Parent and LP.Character and not p:IsDescendantOf(LP.Character) then
+			seenSet[p] = true
+			list[#list + 1] = p
+		end
+	end
+	return list
+end
+
+local function pickTarget(fromPos)
+	local now = os.clock()
+	local best, bestScore = nil, math.huge
+	for _, p in ipairs(eggCache) do
+		local t = cooldown[p]
+		if p.Parent and (not t or (now - t) > CFG.reGrabWait) then
+			local ok, pos = pcall(function() return p.Position end)
+			if ok then
+				local score = (pos - fromPos).Magnitude
+				if CFG.pick == "far" then score = -score end
+				if score < bestScore then bestScore, best = score, p end
+			end
+		end
+	end
+	return best, bestScore
+end
+
+------------------------------------------------------------------
+-- lấy trứng: teleport CFrame trực tiếp (không tween, không lặp frame)
+------------------------------------------------------------------
+local function grab(part)
+	local c, root, hum = getChar()
+	if not root then return false end
+	if not baseCF then baseCF = root.CFrame end
+
+	pcall(function()
+		root.AssemblyLinearVelocity  = Vector3.new()
+		root.AssemblyAngularVelocity = Vector3.new()
+	end)
+
+	local ok = pcall(function()
+		root.CFrame = part.CFrame * CFrame.new(0, 1.2, 0)
+	end)
+	if not ok then return false end
+
+	task.wait(CFG.grabWait)
+
+	pcall(function()
+		if root and root.Parent then
+			root.CFrame = baseCF
+			root.AssemblyLinearVelocity = Vector3.new()
+		end
+	end)
+
+	cooldown[part] = os.clock()
+	trips = trips + 1
+	return true, hum
+end
+
+------------------------------------------------------------------
+-- giảm lag
+------------------------------------------------------------------
+local function applyGFX()
+	if not CFG.lowGFX then return end
+	pcall(function()
+		local L = game:GetService("Lighting")
+		L.GlobalShadows = false
+		L.FogEnd = 1e5
+		L.EnvironmentDiffuseScale = 0
+		L.EnvironmentSpecularScale = 0
+	end)
+	pcall(function() if setfpscap then setfpscap(60) end end)
+	if CFG.killFX then
+		task.spawn(function()
+			local n = 0
+			for _, d in ipairs(workspace:GetDescendants()) do
+				if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam")
+					or d:IsA("Smoke") or d:IsA("Fire") or d:IsA("Sparkles") then
+					pcall(function() d.Enabled = false end)
+					n = n + 1
+					if n > 3000 then break end
+				end
+			end
+		end)
+	end
+end
+
+------------------------------------------------------------------
+-- camera: freeze để màn hình không bị kéo giật mỗi lần teleport
+------------------------------------------------------------------
+local function camFreeze()
+	local _, _, hum = getChar()
+	savedCam = cam.CFrame
+	if CFG.camMode == "freeze" then
+		cam.CameraType = Enum.CameraType.Scriptable
+		cam.CFrame = savedCam
+	elseif hum then
+		cam.CameraSubject = hum
+		cam.CameraType = Enum.CameraType.Custom
+	end
+end
+
+local function camRestore()
+	pcall(function()
+		local _, _, hum = getChar()
+		cam.CameraType = Enum.CameraType.Custom
+		if hum then cam.CameraSubject = hum end
+	end)
+end
+
+------------------------------------------------------------------
+-- chết / hồi sinh: lấy lại vị trí base, không teleport về chỗ cũ
+------------------------------------------------------------------
+pcall(function()
+	LP.CharacterAdded:Connect(function()
+		task.wait(1.5)
+		baseCF = nil
+		local _, r = getChar()
+		if r then baseCF = r.CFrame end
+	end)
+end)
+
+------------------------------------------------------------------
+-- vòng lặp chính
+------------------------------------------------------------------
+local function mainLoop()
+	while running do
+		local ok = pcall(function()
+			local c, root = getChar()
+			if not root then
+				task.wait(0.4)
+				return
+			end
+			if os.clock() - cacheAt > 2.5 then
+				eggCache = scanEggs()
+				cacheAt = os.clock()
+			end
+			local target = pickTarget(root.Position)
+			if target then
+				grab(target)
+			else
+				task.wait(0.3)
+			end
+			if CFG.maxTrips > 0 and trips >= CFG.maxTrips then
+				running = false
+			end
+		end)
+		task.wait(ok and CFG.delay or 0.5)
+	end
+end
+
+------------------------------------------------------------------
+-- UI nhỏ: bật/tắt + stop, kéo được
+------------------------------------------------------------------
+local statusLbl
+local function buildUI()
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "EggStealUI"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	local ok = pcall(function() gui.Parent = game:GetService("CoreGui") end)
+	if not ok or not gui.Parent then
+		gui.Parent = LP:WaitForChild("PlayerGui")
+	end
+
+	local f = Instance.new("Frame")
+	f.Size = UDim2.fromOffset(178, 92)
+	f.Position = UDim2.new(0, 14, 0, 90)
+	f.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+	f.BackgroundTransparency = 0.15
+	f.BorderSizePixel = 0
+	f.Active = true
+	f.Parent = gui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 10)
+	corner.Parent = f
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -12, 0, 22)
+	title.Position = UDim2.fromOffset(10, 4)
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 12
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.TextColor3 = Color3.fromRGB(120, 230, 140)
+	title.Text = "STEAL EGG • AUTO"
+	title.Parent = f
+
+	statusLbl = Instance.new("TextLabel")
+	statusLbl.Size = UDim2.new(1, -20, 0, 18)
+	statusLbl.Position = UDim2.fromOffset(10, 26)
+	statusLbl.BackgroundTransparency = 1
+	statusLbl.Font = Enum.Font.Gotham
+	statusLbl.TextSize = 11
+	statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+	statusLbl.TextColor3 = Color3.fromRGB(200, 200, 205)
+	statusLbl.Text = "Đang tắt"
+	statusLbl.Parent = f
+
+	local function mkBtn(txt, col, x)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(76, 30)
+		b.Position = UDim2.fromOffset(x, 52)
+		b.BackgroundColor3 = col
+		b.BorderSizePixel = 0
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 12
+		b.TextColor3 = Color3.new(1, 1, 1)
+		b.Text = txt
+		b.Parent = f
+		local c2 = Instance.new("UICorner")
+		c2.CornerRadius = UDim.new(0, 8)
+		c2.Parent = b
+		return b
+	end
+
+	local btnToggle = mkBtn("BẬT", Color3.fromRGB(40, 150, 80), 10)
+	local btnStop   = mkBtn("STOP", Color3.fromRGB(180, 50, 55), 92)
+
+	-- kéo thả
+	local dragging, dragStart, startPos = false, nil, nil
+	f.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1
+			or i.UserInputType == Enum.UserInputType.Touch then
+			dragging, dragStart, startPos = true, i.Position, f.Position
+		end
+	end)
+	UIS.InputChanged:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement
+			or i.UserInputType == Enum.UserInputType.Touch) then
+			local d = i.Position - dragStart
+			f.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+				startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	UIS.InputEnded:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1
+			or i.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+
+	-- cập nhật status
+	task.spawn(function()
+		while gui.Parent do
+			task.wait(0.5)
+			if statusLbl then
+				statusLbl.Text = string.format("%s  •  trứng: %d  •  lấy: %d",
+					running and "ĐANG CHẠY" or "Đang tắt", #eggCache, trips)
+			end
+		end
+	end)
+
+	return gui, btnToggle, btnStop
+end
+
+------------------------------------------------------------------
+-- start / stop
+------------------------------------------------------------------
+local gui, btnToggle, btnStop
+local function start()
+	if running then return end
+	local _, root = getChar()
+	if not root then
+		print("[EGG] chưa có nhân vật, thử lại sau 1 giây")
+		task.wait(1)
+		local _, r2 = getChar()
+		if not r2 then return end
+		root = r2
+	end
+	baseCF = baseCF or root.CFrame
+	eggCache = scanEggs()
+	cacheAt = os.clock()
+	camFreeze()
+	running = true
+	if btnToggle then btnToggle.Text = "TẮT" end
+	print("[EGG] bật • tìm thấy " .. #eggCache .. " quả trứng")
+	task.spawn(mainLoop)
+end
+
+local function stop()
+	running = false
+	camRestore()
+	if btnToggle then btnToggle.Text = "BẬT" end
+	print("[EGG] đã dừng • tổng lấy: " .. trips)
+end
+_G.EGG_STOP = stop
+
+------------------------------------------------------------------
+-- chạy
+------------------------------------------------------------------
+applyGFX()
+gui, btnToggle, btnStop = buildUI()
+btnToggle.MouseButton1Click:Connect(function()
+	if running then stop() else start() end
+end)
+btnStop.MouseButton1Click:Connect(stop)
+
+if CFG.autostart then
+	task.spawn(function()
+		task.wait(0.6)
+		start()
+	end)
+end
+
+print("[EGG] load xong. Sửa CFG.delay / CFG.camMode nếu muốn khác.")
+  
